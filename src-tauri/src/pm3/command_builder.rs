@@ -207,17 +207,17 @@ pub fn build_nexwatch_clone(raw: &str) -> String {
 // LF clone commands — 11 new types
 // ---------------------------------------------------------------------------
 
-/// Presco clone with hex data.
+/// Presco clone with the 8-digit hex "Full code".
+/// PM3 `lf presco clone` takes `-c <hex>` (full code) or `-d <9-digit id>`;
+/// there is no `--sitecode`/`--usercode` flag (site/user are display-only
+/// decodings of the full code).
 pub fn build_presco_clone_hex(hex: &str) -> String {
-    format!("lf presco clone -d {}", hex)
+    format!("lf presco clone -c {}", hex)
 }
 
-/// Presco clone with site code + user code.
-pub fn build_presco_clone(site_code: u32, user_code: u32) -> String {
-    format!(
-        "lf presco clone --sitecode {} --usercode {}",
-        site_code, user_code
-    )
+/// Presco clone with the 9-digit decimal card ID (`-d`).
+pub fn build_presco_clone_id(card_id: u32) -> String {
+    format!("lf presco clone -d {}", card_id)
 }
 
 /// Nedap clone with subtype + customer code + ID.
@@ -434,15 +434,24 @@ pub fn build_clone_command(
         // --- New 11 types ---
 
         CardType::Presco => {
-            if let (Some(sc), Some(uc)) =
-                (decoded.get("site_code"), decoded.get("user_code"))
+            // Prefer the 8-digit hex "Full code" (`-c`); the parser stores it
+            // in decoded["full_code"], else the uid is the full code hex.
+            if let Some(full) = decoded
+                .get("full_code")
+                .filter(|h| validate_hex(h, "full_code").is_ok())
             {
-                if let (Ok(sc_n), Ok(uc_n)) = (sc.parse::<u32>(), uc.parse::<u32>()) {
-                    return Some(build_presco_clone(sc_n, uc_n));
-                }
+                return Some(build_presco_clone_hex(full));
             }
-            // uid already validated at top (hex with optional colons)
-            Some(build_presco_clone_hex(uid))
+            // Fallback: a 9-digit decimal card ID via `-d`.
+            if let Some(id) = decoded.get("card_id").and_then(|v| v.parse::<u32>().ok()) {
+                return Some(build_presco_clone_id(id));
+            }
+            // Last resort: the uid, only if it is pure hex (the full code).
+            if validate_hex(uid, "uid").is_ok() {
+                Some(build_presco_clone_hex(uid))
+            } else {
+                None
+            }
         }
 
         CardType::Nedap => {
@@ -634,9 +643,19 @@ pub fn build_hf_autopwn(card_type: &CardType) -> String {
 // HF clone write commands
 // ---------------------------------------------------------------------------
 
+/// Append the MIFARE Classic size flag. The relevant client commands default
+/// to `--1k`; a 4K card must pass `--4k` or only the first 1K is written/read.
+fn mf_size_flag(four_k: bool) -> &'static str {
+    if four_k {
+        " --4k"
+    } else {
+        ""
+    }
+}
+
 /// Gen1a: load full dump via magic wakeup (40/43) backdoor.
-pub fn build_mf_cload(dump_path: &str) -> String {
-    format!("hf mf cload -f {}", dump_path)
+pub fn build_mf_cload(dump_path: &str, four_k: bool) -> String {
+    format!("hf mf cload -f {}{}", dump_path, mf_size_flag(four_k))
 }
 
 /// Gen2/CUID: force 14a config to allow block 0 write.
@@ -657,8 +676,8 @@ pub fn build_mf_wrbl0(key: &str, data: &str) -> String {
 }
 
 /// Gen2/Gen3: restore all blocks from a binary dump file.
-pub fn build_mf_restore(dump_path: &str) -> String {
-    format!("hf mf restore -f {}", dump_path)
+pub fn build_mf_restore(dump_path: &str, four_k: bool) -> String {
+    format!("hf mf restore -f {}{}", dump_path, mf_size_flag(four_k))
 }
 
 /// Gen3: set UID via APDU command. `uid`: 8 or 14 hex chars (no spaces).
@@ -666,14 +685,15 @@ pub fn build_mf_gen3uid(uid: &str) -> String {
     format!("hf mf gen3uid --uid {}", uid)
 }
 
-/// Gen3: write block 0 via APDU command. `block0`: 32 hex chars.
+/// Gen3: write block 0 via APDU command. `block0`: up to 32 hex chars.
+/// PM3 `hf mf gen3blk` takes the data via `-d`/`--data`, not positionally.
 pub fn build_mf_gen3blk(block0: &str) -> String {
-    format!("hf mf gen3blk {}", block0)
+    format!("hf mf gen3blk -d {}", block0)
 }
 
 /// Gen4 GTU/UMC: load full dump via gload.
-pub fn build_mf_gload(dump_path: &str) -> String {
-    format!("hf mf gload -f {}", dump_path)
+pub fn build_mf_gload(dump_path: &str, four_k: bool) -> String {
+    format!("hf mf gload -f {}{}", dump_path, mf_size_flag(four_k))
 }
 
 /// Gen4 GDM: write a single block. `blk`: 0-255, `data`: 32 hex chars.
@@ -727,14 +747,14 @@ pub fn build_mf_rdbl(blk: u16, key: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Gen1a: read all blocks via magic wakeup (40/43) backdoor. No keys needed.
-pub fn build_mf_cview() -> &'static str {
-    "hf mf cview"
+pub fn build_mf_cview(four_k: bool) -> String {
+    format!("hf mf cview{}", mf_size_flag(four_k))
 }
 
 /// MIFARE Classic: dump all blocks using recovered keys.
 /// Auto-discovers `hf-mf-<UID>-key.bin` in working directory.
-pub fn build_mf_dump() -> &'static str {
-    "hf mf dump"
+pub fn build_mf_dump(four_k: bool) -> String {
+    format!("hf mf dump{}", mf_size_flag(four_k))
 }
 
 // ---------------------------------------------------------------------------
@@ -820,8 +840,14 @@ mod tests {
 
     #[test]
     fn mf_cload_cmd() {
-        let cmd = build_mf_cload("hf-mf-01020304-dump.bin");
+        let cmd = build_mf_cload("hf-mf-01020304-dump.bin", false);
         assert_eq!(cmd, "hf mf cload -f hf-mf-01020304-dump.bin");
+    }
+
+    #[test]
+    fn mf_cload_4k_adds_size_flag() {
+        let cmd = build_mf_cload("hf-mf-01020304-dump.bin", true);
+        assert_eq!(cmd, "hf mf cload -f hf-mf-01020304-dump.bin --4k");
     }
 
     // -- Gen2/CUID clone --
@@ -850,8 +876,14 @@ mod tests {
 
     #[test]
     fn mf_restore_cmd() {
-        let cmd = build_mf_restore("hf-mf-AABBCCDD-dump.bin");
+        let cmd = build_mf_restore("hf-mf-AABBCCDD-dump.bin", false);
         assert_eq!(cmd, "hf mf restore -f hf-mf-AABBCCDD-dump.bin");
+    }
+
+    #[test]
+    fn mf_restore_4k_adds_size_flag() {
+        let cmd = build_mf_restore("hf-mf-AABBCCDD-dump.bin", true);
+        assert_eq!(cmd, "hf mf restore -f hf-mf-AABBCCDD-dump.bin --4k");
     }
 
     // -- Gen3 clone --
@@ -871,15 +903,21 @@ mod tests {
     #[test]
     fn mf_gen3blk_cmd() {
         let cmd = build_mf_gen3blk("0102030404080400000000000000BEEF");
-        assert_eq!(cmd, "hf mf gen3blk 0102030404080400000000000000BEEF");
+        assert_eq!(cmd, "hf mf gen3blk -d 0102030404080400000000000000BEEF");
     }
 
     // -- Gen4 GTU clone --
 
     #[test]
     fn mf_gload_cmd() {
-        let cmd = build_mf_gload("hf-mf-01020304-dump.bin");
+        let cmd = build_mf_gload("hf-mf-01020304-dump.bin", false);
         assert_eq!(cmd, "hf mf gload -f hf-mf-01020304-dump.bin");
+    }
+
+    #[test]
+    fn mf_gload_4k_adds_size_flag() {
+        let cmd = build_mf_gload("hf-mf-01020304-dump.bin", true);
+        assert_eq!(cmd, "hf mf gload -f hf-mf-01020304-dump.bin --4k");
     }
 
     // -- Gen4 GDM clone --
@@ -946,11 +984,50 @@ mod tests {
 
     #[test]
     fn mf_cview_cmd() {
-        assert_eq!(build_mf_cview(), "hf mf cview");
+        assert_eq!(build_mf_cview(false), "hf mf cview");
+        assert_eq!(build_mf_cview(true), "hf mf cview --4k");
     }
 
     #[test]
     fn mf_dump_cmd() {
-        assert_eq!(build_mf_dump(), "hf mf dump");
+        assert_eq!(build_mf_dump(false), "hf mf dump");
+        assert_eq!(build_mf_dump(true), "hf mf dump --4k");
+    }
+
+    // -- Presco clone (flag correctness) --
+
+    #[test]
+    fn presco_clone_uses_full_code_flag() {
+        // `-c <hex>` is the real flag; `--sitecode/--usercode` do not exist.
+        assert_eq!(build_presco_clone_hex("0031E07E"), "lf presco clone -c 0031E07E");
+        assert_eq!(build_presco_clone_id(123456789), "lf presco clone -d 123456789");
+    }
+
+    #[test]
+    fn presco_dispatch_prefers_full_code() {
+        let mut decoded = std::collections::HashMap::new();
+        decoded.insert("full_code".to_string(), "0031E07E".to_string());
+        decoded.insert("site_code".to_string(), "0".to_string());
+        decoded.insert("user_code".to_string(), "57470".to_string());
+        let cmd = build_clone_command(&CardType::Presco, "0031E07E", &decoded);
+        assert_eq!(cmd.as_deref(), Some("lf presco clone -c 0031E07E"));
+    }
+
+    // -- EM4305 support (every cloneable LF type accepts --em) --
+
+    #[test]
+    fn em4305_supported_for_new_lf_types() {
+        for t in [
+            CardType::Presco,
+            CardType::Nedap,
+            CardType::GProxII,
+            CardType::Gallagher,
+            CardType::PAC,
+        ] {
+            assert!(t.supports_em4305(), "{:?} should support --em", t);
+        }
+        // HF and non-cloneable LF types never take --em.
+        assert!(!CardType::MifareClassic1K.supports_em4305());
+        assert!(!CardType::COTAG.supports_em4305());
     }
 }

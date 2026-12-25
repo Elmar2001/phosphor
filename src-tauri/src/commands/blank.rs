@@ -58,16 +58,20 @@ async fn detect_t5577(
     port: &str,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
-    let output = connection::run_command(app, port, command_builder::build_t5577_detect()).await?;
+    // Capture (don't error on a non-detect exit): a wrong/absent card should
+    // report "no T5577 blank", not propagate an error that resets the wizard.
+    let output = connection::run_command_capture(app, port, command_builder::build_t5577_detect())
+        .await
+        .map(|o| o.output)
+        .unwrap_or_default();
     let status = output_parser::parse_t5577_detect(&output);
 
     if status.detected {
         // Check if the card already has data by running lf search
-        let existing_data_type = match connection::run_command(app, port, "lf search").await {
-            Ok(search_output) => {
-                output_parser::parse_lf_search(&search_output)
-                    .map(|(card_type, _)| format!("{:?}", card_type))
-            }
+        let existing_data_type = match connection::run_command_capture(app, port, "lf search").await
+        {
+            Ok(outcome) => output_parser::parse_lf_search(&outcome.output)
+                .map(|(card_type, _)| format!("{:?}", card_type)),
             Err(_) => None,
         };
 
