@@ -404,7 +404,10 @@ static T5577_MOD_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static T5577_PASSWORD_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\[\+\]\s*(?:Found valid )?[Pp]assword[:\s]+([0-9A-Fa-f]{8})")
+    // Real client output: "[+] found valid password: [ 51243648 ]".
+    // Also tolerates "password : [ x ]" and "password [ x ]" — anything
+    // non-hex (spaces, colon, brackets) may sit between the word and the key.
+    Regex::new(r"(?i)password[^0-9A-Fa-f\n]*([0-9A-Fa-f]{8})")
         .expect("bad t5577 password found regex")
 });
 
@@ -1678,32 +1681,34 @@ fn parse_presco(clean: &str) -> Option<(CardType, CardData)> {
     let mut decoded = HashMap::new();
     decoded.insert("type".to_string(), "Presco".to_string());
 
-    // Try site code + user code
+    // Site/user codes are display-only decodings of the full code.
     if let Some(caps) = PRESCO_SC_UC_RE.captures(clean) {
-        let sc = caps[1].to_string();
-        let uc = caps[2].to_string();
-        decoded.insert("site_code".to_string(), sc.clone());
-        decoded.insert("user_code".to_string(), uc.clone());
-        let uid = format!("SC{}:UC{}", sc, uc);
-        return Some((
-            CardType::Presco,
-            CardData {
-                uid,
-                raw: String::new(),
-                decoded,
-            },
-        ));
+        decoded.insert("site_code".to_string(), caps[1].to_string());
+        decoded.insert("user_code".to_string(), caps[2].to_string());
     }
 
-    // Fallback to hex card ID
+    // The 8-digit hex "Full code" is what the clone command needs (`-c`).
+    // Make it the uid so verification compares the right value.
     if let Some(caps) = PRESCO_RE.captures(clean) {
         let hex = caps[1].to_uppercase();
-        decoded.insert("hex".to_string(), hex.clone());
+        decoded.insert("full_code".to_string(), hex.clone());
         return Some((
             CardType::Presco,
             CardData {
                 uid: hex.clone(),
                 raw: hex,
+                decoded,
+            },
+        ));
+    }
+
+    // No full code parsed, but we still identified a Presco tag via site/user.
+    if decoded.contains_key("site_code") {
+        return Some((
+            CardType::Presco,
+            CardData {
+                uid: String::new(),
+                raw: String::new(),
                 decoded,
             },
         ));
@@ -2302,7 +2307,9 @@ mod tests {
         );
         let (card_type, data) = parse_lf_search(&output).expect("should parse Presco");
         assert_eq!(card_type, CardType::Presco);
-        assert_eq!(data.decoded.get("hex").unwrap(), "001CA7E6A");
+        // The 8/9-digit hex "Full code" is what the clone command needs.
+        assert_eq!(data.decoded.get("full_code").unwrap(), "001CA7E6A");
+        assert_eq!(data.uid, "001CA7E6A");
     }
 
     #[test]
@@ -2319,18 +2326,22 @@ mod tests {
     #[test]
     fn clone_presco_hex() {
         let mut decoded = HashMap::new();
-        decoded.insert("hex".to_string(), "001CA7E6A".to_string());
+        decoded.insert("full_code".to_string(), "001CA7E6A".to_string());
         let cmd = build_clone_command(&CardType::Presco, "001CA7E6A", &decoded);
-        assert_eq!(cmd.unwrap(), "lf presco clone -d 001CA7E6A");
+        // `-c <hex full code>` is the real flag.
+        assert_eq!(cmd.unwrap(), "lf presco clone -c 001CA7E6A");
     }
 
     #[test]
-    fn clone_presco_site_user() {
+    fn clone_presco_site_user_without_full_code_is_unclonable() {
+        // Site/user codes alone can't build a clone command — the `-c`/`-d`
+        // flags need the full code or the decimal ID, and the old
+        // `--sitecode/--usercode` flags never existed.
         let mut decoded = HashMap::new();
         decoded.insert("site_code".to_string(), "42".to_string());
         decoded.insert("user_code".to_string(), "1337".to_string());
         let cmd = build_clone_command(&CardType::Presco, "SC42:UC1337", &decoded);
-        assert_eq!(cmd.unwrap(), "lf presco clone --sitecode 42 --usercode 1337");
+        assert!(cmd.is_none());
     }
 
     #[test]
@@ -2351,8 +2362,9 @@ mod tests {
             "[+] Presco Site code: 0 User code: 57470 Full code: 0031E07E Raw: 10D0000000000000000000000031E07E"
         );
         let (_, data) = parse_lf_search(&output).unwrap();
+        assert_eq!(data.decoded.get("full_code").unwrap(), "0031E07E");
         let cmd = build_clone_command(&CardType::Presco, &data.uid, &data.decoded);
-        assert_eq!(cmd.unwrap(), "lf presco clone --sitecode 0 --usercode 57470");
+        assert_eq!(cmd.unwrap(), "lf presco clone -c 0031E07E");
     }
 
     // =======================================================================
@@ -3221,6 +3233,19 @@ mod tests {
     fn parse_t5577_chk_found() {
         let output = "[+] Found valid password: 51243648";
         assert_eq!(parse_t5577_chk(output).unwrap(), "51243648");
+    }
+
+    #[test]
+    fn parse_t5577_chk_real_bracketed_format() {
+        // The actual client prints the key inside brackets, lowercase.
+        let output = "[=] press pm3 button to abort\n[+] found valid password: [ 51243648 ]";
+        assert_eq!(parse_t5577_chk(output).unwrap(), "51243648");
+    }
+
+    #[test]
+    fn parse_t5577_chk_password_colon_bracket_variant() {
+        let output = "[+] password: [ A1B2C3D4 ]";
+        assert_eq!(parse_t5577_chk(output).unwrap(), "A1B2C3D4");
     }
 
     #[test]

@@ -28,71 +28,59 @@ pub async fn scan_card(
         port
     };
 
-    // 1. Try LF search first (fast path for 125 kHz cards)
+    // 1. Try LF search first (fast path for 125 kHz cards).
+    // `run_command_capture` returns Ok even when the client finds nothing (it
+    // exits PM3_ESOFT then); only a real device/connection error is Err. So a
+    // blank reader reads as "no card" (Retry), not "check connection" (Reconnect).
     let lf_result =
-        connection::run_command(&app, &port, command_builder::build_lf_search()).await;
+        connection::run_command_capture(&app, &port, command_builder::build_lf_search()).await;
 
-    if let Ok(ref output) = lf_result {
-        if let Some((card_type, card_data)) = output_parser::parse_lf_search(output) {
+    if let Ok(ref outcome) = lf_result {
+        if let Some((card_type, card_data)) = output_parser::parse_lf_search(&outcome.output) {
             return finish_scan(&machine, card_type, card_data);
         }
     }
 
     // 2. LF found nothing → try HF search (13.56 MHz)
     let hf_result =
-        connection::run_command(&app, &port, command_builder::build_hf_search()).await;
+        connection::run_command_capture(&app, &port, command_builder::build_hf_search()).await;
 
-    match hf_result {
-        Ok(output) => {
-            if let Some((card_type, mut card_data)) = output_parser::parse_hf_search(&output)
-            {
-                // Enrich HF data with protocol-specific info commands
-                enrich_hf_data(&app, &port, &card_type, &mut card_data).await;
-                return finish_scan(&machine, card_type, card_data);
-            }
-
-            // Neither LF nor HF found a card
-            let mut m = machine.lock().map_err(|e| {
-                AppError::CommandFailed(format!("State lock poisoned: {}", e))
-            })?;
-            m.transition(WizardAction::ReportError {
-                message: "No card detected".to_string(),
-                user_message: "No card found. Place the card on the reader and try again."
-                    .to_string(),
-                recoverable: true,
-                recovery_action: Some(RecoveryAction::Retry),
-            })?;
-            Ok(m.current.clone())
-        }
-        Err(_) => {
-            // HF search also failed — check if LF had a connection error
-            if let Err(e) = lf_result {
-                let mut m = machine.lock().map_err(|e| {
-                    AppError::CommandFailed(format!("State lock poisoned: {}", e))
-                })?;
-                m.transition(WizardAction::ReportError {
-                    message: e.to_string(),
-                    user_message: "Scan failed. Check device connection.".to_string(),
-                    recoverable: true,
-                    recovery_action: Some(RecoveryAction::Reconnect),
-                })?;
-                Ok(m.current.clone())
-            } else {
-                let mut m = machine.lock().map_err(|e| {
-                    AppError::CommandFailed(format!("State lock poisoned: {}", e))
-                })?;
-                m.transition(WizardAction::ReportError {
-                    message: "No card detected".to_string(),
-                    user_message:
-                        "No card found. Place the card on the reader and try again."
-                            .to_string(),
-                    recoverable: true,
-                    recovery_action: Some(RecoveryAction::Retry),
-                })?;
-                Ok(m.current.clone())
-            }
+    if let Ok(ref outcome) = hf_result {
+        if let Some((card_type, mut card_data)) = output_parser::parse_hf_search(&outcome.output) {
+            // Enrich HF data with protocol-specific info commands
+            enrich_hf_data(&app, &port, &card_type, &mut card_data).await;
+            return finish_scan(&machine, card_type, card_data);
         }
     }
+
+    // Neither frequency identified a card. Only call it a connection problem
+    // when BOTH searches actually errored at the device level.
+    let connection_failed = lf_result.is_err() && hf_result.is_err();
+
+    let mut m = machine.lock().map_err(|e| {
+        AppError::CommandFailed(format!("State lock poisoned: {}", e))
+    })?;
+    if connection_failed {
+        let detail = lf_result
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "scan failed".to_string());
+        m.transition(WizardAction::ReportError {
+            message: detail,
+            user_message: "Scan failed. Check device connection.".to_string(),
+            recoverable: true,
+            recovery_action: Some(RecoveryAction::Reconnect),
+        })?;
+    } else {
+        m.transition(WizardAction::ReportError {
+            message: "No card detected".to_string(),
+            user_message: "No card found. Place the card on the reader and try again."
+                .to_string(),
+            recoverable: true,
+            recovery_action: Some(RecoveryAction::Retry),
+        })?;
+    }
+    Ok(m.current.clone())
 }
 
 /// Enrich HF card data with protocol-specific info commands.

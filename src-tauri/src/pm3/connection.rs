@@ -127,13 +127,34 @@ async fn collect_output(
     Ok(out)
 }
 
+/// PM3 return code (as unsigned exit byte) for `PM3_ETIMEOUT` (-4).
+/// The client exits with this on a *serial* timeout — no reply from the device.
+const PM3_RC_ETIMEOUT: i32 = 252;
+
+/// Does the client output look like a device/connection-level failure (as
+/// opposed to a command that simply found nothing)? These are the messages
+/// the client prints when it cannot talk to the Proxmark3 at all, plus the
+/// capabilities-mismatch banner the detection path keys off.
+fn is_connection_error(stdout: &str, stderr: &str) -> bool {
+    let hay = format!("{}\n{}", stdout, stderr).to_lowercase();
+    hay.contains("invalid serial port")
+        || hay.contains("cannot communicate")
+        || hay.contains("proxmark3 does not respond")
+        || hay.contains("offline")
+        || hay.contains("capabilities")
+}
+
 /// Map a finished one-shot PM3 run to cleaned stdout or an error.
-/// PM3 exits with -5 (251 as an unsigned exit status) on its own timeouts.
+///
+/// PM3's own command return code is passed through as the process exit status
+/// (unsigned byte), so a serial timeout `PM3_ETIMEOUT` (-4) shows as 252.
+/// Note that -5/251 is `PM3_EOPABORTED` (operation aborted), NOT a timeout;
+/// it is reported as a command failure like any other non-zero code.
 fn interpret_output(cmd: &str, out: CollectedOutput) -> Result<String, AppError> {
     let code = out.code.unwrap_or(-1);
     match code {
         0 => Ok(strip_ansi(&out.stdout)),
-        -5 | 251 => Err(AppError::Timeout(format!("PM3 timed out running: {}", cmd))),
+        -4 | PM3_RC_ETIMEOUT => Err(AppError::Timeout(format!("PM3 timed out running: {}", cmd))),
         _ => {
             let detail = if out.stderr.trim().is_empty() {
                 strip_ansi(&out.stdout)
@@ -145,6 +166,24 @@ fn interpret_output(cmd: &str, out: CollectedOutput) -> Result<String, AppError>
                 code, detail
             )))
         }
+    }
+}
+
+/// The outcome of a PM3 command that ran to completion: the client's return
+/// code and its cleaned output. Used where a non-zero code is a normal result
+/// (e.g. "no card found") rather than a failure, so the caller's parser can
+/// decide. Spawn failures, serial timeouts and connection errors are still
+/// returned as `Err`.
+#[derive(Debug, Clone)]
+pub struct CommandOutcome {
+    pub code: i32,
+    pub output: String,
+}
+
+impl CommandOutcome {
+    /// True when the client returned success (exit 0).
+    pub fn success(&self) -> bool {
+        self.code == 0
     }
 }
 
@@ -208,6 +247,67 @@ pub async fn run_command<R: Runtime>(
             Err(e)
         }
     }
+}
+
+/// Run a single PM3 command and return its full outcome (return code +
+/// cleaned output) instead of erroring on a non-zero code.
+///
+/// Use this for read/probe commands where "the client ran but found nothing"
+/// (e.g. `lf search` with no card, which exits with `PM3_ESOFT`/246) is a
+/// normal result the caller's parser handles — not a failure. Only genuine
+/// failures are returned as `Err`: a bad port, a spawn failure, a serial
+/// timeout (`PM3_ETIMEOUT`), or a device/connection error (invalid port,
+/// cannot communicate, capabilities mismatch).
+pub async fn run_command_capture<R: Runtime>(
+    app: &AppHandle<R>,
+    port: &str,
+    cmd: &str,
+) -> Result<CommandOutcome, AppError> {
+    validate_invocation(port, cmd)?;
+    emit_output(app, &format!("pm3 --> {}", cmd), false);
+
+    let (mut rx, child) = match spawn_pm3(app, &["-p", port, "-f", "-c", cmd]) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            emit_output(app, &e.to_string(), true);
+            return Err(e);
+        }
+    };
+
+    let out = match collect_output(&mut rx, Instant::now() + PM3_COMMAND_TIMEOUT).await {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = child.kill();
+            let e = AppError::Timeout(format!("PM3 command timed out after 30s: {}", cmd));
+            emit_output(app, &e.to_string(), true);
+            return Err(e);
+        }
+    };
+
+    let code = out.code.unwrap_or(-1);
+    let stdout = strip_ansi(&out.stdout);
+    let stderr = strip_ansi(&out.stderr);
+
+    if code == -4 || code == PM3_RC_ETIMEOUT {
+        let e = AppError::Timeout(format!("PM3 timed out running: {}", cmd));
+        emit_output(app, &e.to_string(), true);
+        return Err(e);
+    }
+    if code != 0 && is_connection_error(&stdout, &stderr) {
+        let detail = if stderr.trim().is_empty() { &stdout } else { &stderr };
+        let e = AppError::CommandFailed(format!("Exit code {}: {}", code, detail.trim()));
+        emit_output(app, &e.to_string(), true);
+        return Err(e);
+    }
+
+    // The command ran; hand back whatever it printed (stderr if stdout empty).
+    let output = if stdout.trim().is_empty() && !stderr.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    emit_output(app, &output, false);
+    Ok(CommandOutcome { code, output })
 }
 
 /// Result of launching the client with `--version`, for diagnostics.
@@ -444,7 +544,9 @@ where
 
     match exit_code {
         Some(0) => Ok(accumulated),
-        Some(-5) | Some(251) => Err(AppError::Timeout("PM3 subprocess timed out".into())),
+        // -4 / 252 is PM3_ETIMEOUT (serial timeout). -5/251 is EOPABORTED,
+        // which is a normal end for a cancelled/aborted op, not a timeout.
+        Some(-4) | Some(252) => Err(AppError::Timeout("PM3 subprocess timed out".into())),
         Some(code) => Err(AppError::CommandFailed(format!(
             "PM3 exited with code {}",
             code
@@ -704,10 +806,29 @@ mod tests {
 
     #[test]
     fn pm3_timeout_codes_map_to_timeout() {
-        for code in [-5, 251] {
+        // PM3_ETIMEOUT is -4, which surfaces as unsigned exit byte 252.
+        for code in [-4, 252] {
             let err = interpret_output("lf search", finished(Some(code), "", "")).unwrap_err();
             assert!(matches!(err, AppError::Timeout(_)));
         }
+    }
+
+    #[test]
+    fn eopaborted_is_a_failure_not_a_timeout() {
+        // -5 / 251 is PM3_EOPABORTED, previously misclassified as a timeout.
+        for code in [-5, 251] {
+            let err =
+                interpret_output("hf mf autopwn", finished(Some(code), "aborted", "")).unwrap_err();
+            assert!(matches!(err, AppError::CommandFailed(_)), "code {code}");
+        }
+    }
+
+    #[test]
+    fn is_connection_error_distinguishes_no_card_from_bad_port() {
+        assert!(is_connection_error("", "[!!] ERROR: invalid serial port /dev/ttyACM9"));
+        assert!(is_connection_error("[!!] capabilities mismatch", ""));
+        // "No known tags" is a normal empty result, not a connection failure.
+        assert!(!is_connection_error("[-] No known 125/134 kHz tags found!", ""));
     }
 
     #[test]
@@ -876,6 +997,7 @@ case "$port" in
   /dev/ttyACM1) echo "[!!] ERROR: capabilities mismatch" >&2; exit 1 ;;
   /dev/ttyACM2) exec sleep 30 ;;
   /dev/ttyACM3) echo "[+] line 1"; echo "[+] line 2"; exec sleep 30 ;;
+  /dev/ttyACM4) echo "[-] No known 125/134 kHz tags found!"; exit 246 ;;
   *) echo "[!!] ERROR: invalid serial port $port" >&2; exit 1 ;;
 esac
 "#;
@@ -934,6 +1056,29 @@ esac
             .await
             .unwrap();
         assert!(out.contains("AT91SAM7S512"));
+    }
+
+    #[tokio::test]
+    async fn capture_treats_no_card_as_ok_outcome() {
+        // "No known tags" exits with PM3_ESOFT (246). run_command_capture must
+        // return Ok so the caller's parser can report "no card", not a failure.
+        let f = fixture("nocard", None);
+        let outcome = run_command_capture(f.app.handle(), "/dev/ttyACM4", "lf search")
+            .await
+            .expect("no-card result should be Ok, not an error");
+        assert_eq!(outcome.code, 246);
+        assert!(!outcome.success());
+        assert!(outcome.output.contains("No known"));
+    }
+
+    #[tokio::test]
+    async fn capture_errors_on_bad_port() {
+        // An invalid serial port is a genuine connection error, still Err.
+        let f = fixture("badport", None);
+        let err = run_command_capture(f.app.handle(), "/dev/ttyACM9", "lf search")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("invalid serial port"));
     }
 
     #[tokio::test]
