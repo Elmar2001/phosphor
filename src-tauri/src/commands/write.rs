@@ -173,8 +173,10 @@ async fn write_t5577_flow(
     log::debug!("T5577 flow: Step 1 detect");
     update_progress(app, machine, 0.1, Some(0), Some(T5577_TOTAL_STEPS))?;
 
-    let detect_out =
-        connection::run_command(app, port, command_builder::build_t5577_detect()).await?;
+    let detect_out = connection::run_command_capture(app, port, command_builder::build_t5577_detect())
+        .await
+        .map(|o| o.output)
+        .unwrap_or_default();
     let t5577_status = output_parser::parse_t5577_detect(&detect_out);
     log::debug!("T5577 detect: detected={}, pw={}", t5577_status.detected, t5577_status.password_set);
 
@@ -337,8 +339,10 @@ async fn write_em4305_flow(
     // Mirrors the T5577 detect step to prevent wiping air / wrong chip.
     update_progress(app, machine, 0.1, Some(0), Some(EM4305_TOTAL_STEPS))?;
 
-    let info_out =
-        connection::run_command(app, port, command_builder::build_em4305_info()).await?;
+    let info_out = connection::run_command_capture(app, port, command_builder::build_em4305_info())
+        .await
+        .map(|o| o.output)
+        .unwrap_or_default();
 
     if !output_parser::parse_em4305_info(&info_out) {
         return report_error(
@@ -363,11 +367,20 @@ async fn write_em4305_flow(
     let verify_out =
         connection::run_command(app, port, &command_builder::build_em4305_read_word(0)).await?;
     if let Some(word0) = output_parser::parse_em4305_word0(&verify_out) {
-        if word0 != "00000000" {
+        // `lf em 4x05 wipe` does NOT zero word 0 — it rewrites the chip-info /
+        // config word, whose value depends on the chip family:
+        //   EM4305 -> 00040072, EM4205 -> 00040070, EM4369/4469 -> 00020078.
+        // A wiped card therefore reads back one of these (or all-zero on an
+        // atypical chip), while an UNwiped card keeps its old config word, so
+        // we only treat an unexpected value as a failure.
+        const WIPED_WORD0: &[&str] = &["00000000", "00040072", "00040070", "00020078"];
+        let upper = word0.to_uppercase();
+        if !WIPED_WORD0.iter().any(|w| w.eq_ignore_ascii_case(&upper)) {
             return report_error(
                 machine,
                 &format!(
-                    "EM4305 wipe verification failed — word 0 is {} (expected 00000000)",
+                    "EM4305 wipe verification failed — word 0 is {} (expected a wiped \
+                     config word such as 00040072)",
                     word0
                 ),
                 "Wipe verification failed. The card may not have been wiped correctly. \

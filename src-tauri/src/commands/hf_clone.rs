@@ -155,6 +155,21 @@ pub async fn hf_autopwn(
     )
     .await;
 
+    // A partial key recovery exits non-zero (PM3_EPARTIAL) even though autopwn
+    // wrote a usable (partial) dump. Treat that as success as long as we saw a
+    // dump file go by, so the clone can still proceed with the blocks we got.
+    let have_usable_dump = dump_complete || (dump_partial && dump_file.is_some());
+    let result = match result {
+        Err(e) if !matches!(e, AppError::Cancelled) && have_usable_dump => {
+            log::warn!(
+                "autopwn returned {} but a dump was produced; continuing with it",
+                e
+            );
+            Ok(String::new())
+        }
+        other => other,
+    };
+
     match result {
         Ok(_output) => {
             // Store dump file path in HfOperationState for the write phase
@@ -280,10 +295,13 @@ pub async fn hf_write_clone(
         })?
     };
 
+    // 4K cards must tell cload/restore/gload to write all 40 sectors.
+    let four_k = matches!(card_type, CardType::MifareClassic4K);
+
     // Run the write workflow, catching errors to report via FSM
     let result = match blank_type {
         BlankType::MagicMifareGen1a => {
-            write_gen1a(&app, &port, &dump_path, &machine).await
+            write_gen1a(&app, &port, &dump_path, four_k, &machine).await
         }
         BlankType::MagicMifareGen2 => {
             write_gen2(&app, &port, &dump_path, &source_uid, &card_type, &machine).await
@@ -292,10 +310,10 @@ pub async fn hf_write_clone(
             write_gen3(&app, &port, &dump_path, &source_uid, &card_type, &machine).await
         }
         BlankType::MagicMifareGen4GTU => {
-            write_gen4_gtu(&app, &port, &dump_path, &machine).await
+            write_gen4_gtu(&app, &port, &dump_path, four_k, &machine).await
         }
         BlankType::MagicMifareGen4GDM => {
-            write_gen4_gdm(&app, &port, &dump_path, &machine).await
+            write_gen4_gdm(&app, &port, &dump_path, four_k, &machine).await
         }
         BlankType::MagicUltralight => {
             write_ultralight(&app, &port, &dump_path, &machine).await
@@ -427,11 +445,12 @@ async fn write_gen1a(
     app: &AppHandle,
     port: &str,
     dump_path: &str,
+    four_k: bool,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
     update_write_progress(app, machine, 0.3, Some(1), Some(2))?;
 
-    let cmd = command_builder::build_mf_cload(dump_path);
+    let cmd = command_builder::build_mf_cload(dump_path, four_k);
     let output = connection::run_command(app, port, &cmd).await?;
     check_write_output(&output)?;
 
@@ -444,33 +463,46 @@ async fn write_gen2(
     port: &str,
     dump_path: &str,
     _source_uid: &str,
-    _card_type: &CardType,
+    card_type: &CardType,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
     let total: u16 = 5;
+    let four_k = matches!(card_type, CardType::MifareClassic4K);
 
     // Step 1: Force 14a config to allow block 0 write
     update_write_progress(app, machine, 0.1, Some(1), Some(total))?;
     let cmd = command_builder::build_mf_gen2_config_force();
     connection::run_command(app, port, cmd).await?;
 
-    // Step 2: Read block 0 from dump and force-write it
-    update_write_progress(app, machine, 0.3, Some(2), Some(total))?;
-    let block0 = read_block0_from_dump(dump_path)?;
-    let cmd = command_builder::build_mf_wrbl0("FFFFFFFFFFFF", &block0);
-    let output = connection::run_command(app, port, &cmd).await?;
-    check_write_output(&output)?;
+    // Steps 2-3: force-write block 0, then restore every block. Whatever
+    // happens here, the 14a config MUST be reset to standard afterwards —
+    // leaving `--atqa force` set breaks ordinary scanning of other cards. So
+    // the write result is captured and the reset always runs before we return.
+    let write_result = async {
+        // Step 2: Read block 0 from dump and force-write it
+        update_write_progress(app, machine, 0.3, Some(2), Some(total))?;
+        let block0 = read_block0_from_dump(dump_path)?;
+        let cmd = command_builder::build_mf_wrbl0("FFFFFFFFFFFF", &block0);
+        let output = connection::run_command(app, port, &cmd).await?;
+        check_write_output(&output)?;
 
-    // Step 3: Restore all blocks from dump
-    update_write_progress(app, machine, 0.6, Some(3), Some(total))?;
-    let cmd = command_builder::build_mf_restore(dump_path);
-    let output = connection::run_command(app, port, &cmd).await?;
-    check_write_output(&output)?;
+        // Step 3: Restore all blocks from dump
+        update_write_progress(app, machine, 0.6, Some(3), Some(total))?;
+        let cmd = command_builder::build_mf_restore(dump_path, four_k);
+        let output = connection::run_command(app, port, &cmd).await?;
+        check_write_output(&output)?;
+        Ok::<(), AppError>(())
+    }
+    .await;
 
-    // Step 4: Reset 14a config to standard
+    // Step 4: Reset 14a config to standard (best-effort, always attempted).
     update_write_progress(app, machine, 0.85, Some(4), Some(total))?;
-    let cmd = command_builder::build_mf_gen2_config_reset();
-    connection::run_command(app, port, cmd).await?;
+    let reset = command_builder::build_mf_gen2_config_reset();
+    if let Err(e) = connection::run_command(app, port, reset).await {
+        log::warn!("Gen2 config reset failed: {}", e);
+    }
+
+    write_result?;
 
     finish_write(app, machine).await
 }
@@ -481,10 +513,11 @@ async fn write_gen3(
     port: &str,
     dump_path: &str,
     source_uid: &str,
-    _card_type: &CardType,
+    card_type: &CardType,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
     let total: u16 = 4;
+    let four_k = matches!(card_type, CardType::MifareClassic4K);
 
     // Step 1: Set UID via APDU
     update_write_progress(app, machine, 0.1, Some(1), Some(total))?;
@@ -503,7 +536,7 @@ async fn write_gen3(
 
     // Step 3: Restore all blocks from dump
     update_write_progress(app, machine, 0.65, Some(3), Some(total))?;
-    let cmd = command_builder::build_mf_restore(dump_path);
+    let cmd = command_builder::build_mf_restore(dump_path, four_k);
     let output = connection::run_command(app, port, &cmd).await?;
     check_write_output(&output)?;
 
@@ -515,11 +548,12 @@ async fn write_gen4_gtu(
     app: &AppHandle,
     port: &str,
     dump_path: &str,
+    four_k: bool,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
     update_write_progress(app, machine, 0.3, Some(1), Some(2))?;
 
-    let cmd = command_builder::build_mf_gload(dump_path);
+    let cmd = command_builder::build_mf_gload(dump_path, four_k);
     let output = connection::run_command(app, port, &cmd).await?;
     check_write_output(&output)?;
 
@@ -532,11 +566,12 @@ async fn write_gen4_gdm(
     app: &AppHandle,
     port: &str,
     dump_path: &str,
+    four_k: bool,
     machine: &State<'_, Mutex<WizardMachine>>,
 ) -> Result<WizardState, AppError> {
     update_write_progress(app, machine, 0.3, Some(1), Some(2))?;
 
-    let cmd = command_builder::build_mf_cload(dump_path);
+    let cmd = command_builder::build_mf_cload(dump_path, four_k);
     let output = connection::run_command(app, port, &cmd).await?;
     check_write_output(&output)?;
 
@@ -691,11 +726,12 @@ fn report_error(
 pub async fn hf_verify_clone(
     app: AppHandle,
     source_uid: String,
-    _card_type: CardType,
+    card_type: CardType,
     blank_type: BlankType,
     machine: State<'_, Mutex<WizardMachine>>,
     hf_state: State<'_, HfOperationState>,
 ) -> Result<WizardState, AppError> {
+    let four_k = matches!(card_type, CardType::MifareClassic4K);
     // Guard: must be in Verifying state
     let port = {
         let m = machine.lock().map_err(|e| {
@@ -759,7 +795,7 @@ pub async fn hf_verify_clone(
             verify_readback(
                 &app,
                 &port,
-                command_builder::build_mf_cview(),
+                &command_builder::build_mf_cview(four_k),
                 &hf_state,
                 16,
             )
@@ -773,7 +809,7 @@ pub async fn hf_verify_clone(
             verify_readback(
                 &app,
                 &port,
-                command_builder::build_mf_dump(),
+                &command_builder::build_mf_dump(four_k),
                 &hf_state,
                 16,
             )
