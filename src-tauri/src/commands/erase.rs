@@ -28,9 +28,19 @@ pub async fn detect_chip(app: AppHandle, port: String) -> Result<DetectChipResul
         return Err(AppError::CommandFailed("Invalid port".into()));
     }
 
-    // Try T5577 first (most common LF blank)
-    let t5577_output =
-        connection::run_command(&app, &port, command_builder::build_t5577_detect()).await?;
+    // Try T5577 first (most common LF blank). Use the capture variant: when no
+    // T5577 is present the client exits non-zero, and erroring here would skip
+    // the EM4305 probe below entirely. `.unwrap_or_default()` lets a real
+    // connection error fall through to an empty (undetected) status, and we
+    // then still try EM4305 before giving up.
+    let t5577_output = connection::run_command_capture(
+        &app,
+        &port,
+        command_builder::build_t5577_detect(),
+    )
+    .await
+    .map(|o| o.output)
+    .unwrap_or_default();
     let t5577_status = output_parser::parse_t5577_detect(&t5577_output);
 
     if t5577_status.detected {
